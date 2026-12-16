@@ -250,25 +250,42 @@ class JobScheduler(JobSchedulerExecutorInterface):
 
             self._dp2_wakeup_pending = False
 
-        if paths:
-            dag = self.workflow.dag
+        if not paths:
+            return
 
-            waiting_before = len(dag._dp2_waiting_external)
+        dag = self.workflow.dag
+        waiting_before = len(dag._dp2_waiting_external)
 
-            dag._dp2_check_external_paths(paths)
+        ready_paths = set()
 
-            waiting_after = len(dag._dp2_waiting_external)
+        for path in paths:
+            # Existing behavior: support external() without source_pattern.
+            if path in dag._dp2_waiting_external:
+                ready_paths.add(path)
 
-            if not getattr(self, "_dp2_logged_first_batch", False):
-                print(
-                    f"[SCHEDULER] First batch: "
-                    f"events={len(paths)}, "
-                    f"waiting_before={waiting_before}, "
-                    f"waiting_after={waiting_after}, "
-                    f"ready={len(dag.ready_jobs)}",
-                    flush=True,
-                )
-                self._dp2_logged_first_batch = True
+            # New behavior: resolve timestamped raw files
+            # and create normalized symbolic links.
+            normalized_path = self._dp2_normalize_external_source(path)
+
+            if normalized_path is not None:
+                ready_paths.add(normalized_path)
+
+        if ready_paths:
+            dag._dp2_check_external_paths(ready_paths)
+
+        waiting_after = len(dag._dp2_waiting_external)
+
+        if not getattr(self, "_dp2_logged_first_batch", False):
+            print(
+                f"[SCHEDULER] First batch: "
+                f"events={len(paths)}, "
+                f"matched={len(ready_paths)}, "
+                f"waiting_before={waiting_before}, "
+                f"waiting_after={waiting_after}, "
+                f"ready={len(dag.ready_jobs)}",
+                flush=True,
+            )
+            self._dp2_logged_first_batch = True
 
     def _dp2_start_external_watcher(self):
         """Watch the common directory of expected external inputs."""

@@ -1336,12 +1336,27 @@ def get_flag_value(value, flag_type):
             return None
 
 
-def external(value):
+def external(value, *, source_pattern=None):
     """
-    Mark input files as produced externally and allowed to
-    appear after initial DAG construction.
+    Mark input files as externally produced.
+
+    If source_pattern is provided, externally produced files
+    are matched against that pattern and exposed through
+    normalized symbolic links at the paths specified by value.
+
+    The normalized paths remain the DAG dependencies.
     """
-    return flag(value, "external")
+    if source_pattern is None:
+        return flag(value, "external")
+
+    return flag(
+        value,
+        "external",
+        {
+            "source_pattern": os.fspath(source_pattern),
+            "materialization": "symlink",
+        },
+    )
 
 
 def ancient(value):

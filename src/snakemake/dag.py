@@ -166,6 +166,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         self.prioritytargetjobs = set()
         self._ready_jobs = set()
         self._dp2_waiting_external = defaultdict(set)
+        self._dp2_external_sources = {}
         self._jobid = dict()
         self.job_cache = dict()
         self.conda_envs = dict()
@@ -225,7 +226,7 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
         return os.path.normcase(os.path.abspath(os.fspath(path)))
 
     def _dp2_has_missing_external_input(self, job):
-        """Register any external inputs still missing."""
+        """Register externally produced inputs that are still missing."""
         missing = False
 
         for f in job.input:
@@ -233,6 +234,27 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                 continue
 
             path = self._dp2_external_key(f)
+
+            # Retrieve optional source information.
+            external_info = get_flag_value(f, "external")
+
+            if external_info and isinstance(external_info, dict):
+                if not getattr(self, "_dp2_logged_source", False):
+                    print(
+                        "[EXTERNAL DEBUG]",
+                        "normalized:",
+                        str(f),
+                        "metadata:",
+                        external_info,
+                        flush=True,
+                    )
+                    self._dp2_logged_source = True
+
+            if isinstance(external_info, dict):
+                source_pattern = external_info.get("source_pattern")
+
+                if source_pattern:
+                    self._dp2_external_sources[path] = source_pattern
 
             if not os.path.isfile(path):
                 self._dp2_waiting_external[path].add(job)
