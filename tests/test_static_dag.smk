@@ -28,8 +28,12 @@ rule preprocess:
         )
     output:
         "processed/tile_{tile}/image_{image}.txt"
-    shell:
-        "mkdir -p $(dirname {output:q}) && cp {input:q} {output:q}"
+    run:
+        from pathlib import Path
+        import shutil
+
+        Path(str(output[0])).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(input[0]), str(output[0]))
 
 
 rule tile:

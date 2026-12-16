@@ -251,10 +251,8 @@ class DAG(DAGExecutorInterface, DAGReportInterface, DAGSchedulerInterface):
                     self._dp2_logged_source = True
 
             if isinstance(external_info, dict):
-                source_pattern = external_info.get("source_pattern")
-
-                if source_pattern:
-                    self._dp2_external_sources[path] = source_pattern
+                if external_info.get("source_pattern"):
+                    self._dp2_external_sources[path] = external_info
 
             if not os.path.isfile(path):
                 self._dp2_waiting_external[path].add(job)

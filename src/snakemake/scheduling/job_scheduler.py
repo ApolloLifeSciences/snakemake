@@ -13,6 +13,7 @@ __license__ = "MIT"
 
 import asyncio
 import copy
+import re
 import signal
 import sys
 import threading
@@ -33,7 +34,12 @@ from snakemake_interface_scheduler_plugins.base import SchedulerBase
 from snakemake_interface_scheduler_plugins.registry import SchedulerPluginRegistry
 
 from snakemake.exceptions import RuleException, WorkflowError, print_exception
-from snakemake.io import _IOFile
+from snakemake.io import (
+    WILDCARD_REGEX,
+    _IOFile,
+    apply_wildcards,
+    regex_from_filepattern,
+)
 from snakemake.jobs import AbstractJob
 from snakemake.logging import logger
 from snakemake.scheduling.greedy import SchedulerSettings as GreedySchedulerSettings
@@ -110,6 +116,8 @@ class JobScheduler(JobSchedulerExecutorInterface):
         self._dp2_event_lock = threading.Lock()
         self._dp2_wakeup_pending = False
         self._dp2_external_observer = None
+        self._dp2_external_matchers = []
+        self._dp2_source_roots = set()
 
         self.dryrun = self.workflow.dryrun
         self.touch = self.workflow.touch
@@ -287,34 +295,185 @@ class JobScheduler(JobSchedulerExecutorInterface):
             )
             self._dp2_logged_first_batch = True
 
+    def _dp2_prepare_external_matchers(self):
+        """Compile each distinct source template only once."""
+        dag = self.workflow.dag
+
+        self._dp2_external_matchers = []
+        self._dp2_source_roots = set()
+
+        seen = set()
+
+        for info in dag._dp2_external_sources.values():
+            source = dag._dp2_external_key(info["source_pattern"])
+            normalized = dag._dp2_external_key(info["normalized_pattern"])
+
+            key = (source, normalized)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            # The source pattern may contain an unknown timestamp.
+            regex = re.compile(regex_from_filepattern(source))
+
+            # Identify the static directory prefix to watch.
+            first_wildcard = WILDCARD_REGEX.search(source)
+
+            if first_wildcard is None:
+                root = os.path.dirname(source)
+            else:
+                prefix = source[: first_wildcard.start()]
+
+                if prefix.endswith(os.sep):
+                    root = os.path.normpath(prefix)
+                else:
+                    root = os.path.dirname(prefix)
+
+            if not root:
+                raise WorkflowError(f"Cannot determine watch root for {source}")
+
+            self._dp2_source_roots.add(root)
+
+            self._dp2_external_matchers.append((regex, normalized))
+
+        logger.info(
+            f"[EXTERNAL] Registered {len(self._dp2_external_matchers)} source templates"
+        )
+
+    def _dp2_normalize_external_source(self, raw_path):
+        """Map a timestamped raw file to a waiting external input."""
+        dag = self.workflow.dag
+        raw_path = dag._dp2_external_key(raw_path)
+
+        for regex, normalized_pattern in self._dp2_external_matchers:
+            match = regex.fullmatch(raw_path)
+
+            if match is None:
+                continue
+
+            normalized_path = apply_wildcards(
+                normalized_pattern,
+                match.groupdict(),
+            )
+
+            normalized_path = dag._dp2_external_key(normalized_path)
+
+            # Ignore source files not required by the DAG.
+            if normalized_path not in dag._dp2_waiting_external:
+                continue
+
+            if not os.path.isfile(raw_path):
+                continue
+
+            # A symlink already pointing at the same acquisition
+            # is harmless, including on repeated filesystem events.
+            if os.path.lexists(normalized_path):
+                if os.path.islink(normalized_path) and os.path.realpath(
+                    normalized_path
+                ) == os.path.realpath(raw_path):
+                    return normalized_path
+
+                # Never silently replace the input of a job.
+                raise WorkflowError(
+                    "Conflicting external acquisition:\n"
+                    f"  normalized: {normalized_path}\n"
+                    f"  incoming:   {raw_path}\n"
+                    "A different file already occupies the "
+                    "normalized path."
+                )
+
+            os.makedirs(
+                os.path.dirname(normalized_path),
+                exist_ok=True,
+            )
+
+            try:
+                # Creating a symlink is an atomic filesystem
+                # operation: consumers see the complete link.
+                os.symlink(raw_path, normalized_path)
+
+            except FileExistsError:
+                # Another process could have created it.
+                if not (
+                    os.path.islink(normalized_path)
+                    and os.path.realpath(normalized_path) == os.path.realpath(raw_path)
+                ):
+                    raise
+
+            return normalized_path
+
+        return None
+
     def _dp2_start_external_watcher(self):
-        """Watch the common directory of expected external inputs."""
+        """Watch normal external paths and timestamped source files."""
         dag = self.workflow.dag
 
         if not dag._dp2_waiting_external:
             return
 
-        directories = [os.path.dirname(path) for path in dag._dp2_waiting_external]
+        self._dp2_prepare_external_matchers()
 
-        watch_root = os.path.commonpath(directories)
+        # Ordinary external inputs still need their own watcher.
+        ordinary_roots = {
+            os.path.dirname(path)
+            for path in dag._dp2_waiting_external
+            if path not in dag._dp2_external_sources
+        }
 
-        # For the isolated test, ensure the raw root exists.
-        os.makedirs(watch_root, exist_ok=True)
+        roots = ordinary_roots | self._dp2_source_roots
+
+        # Avoid watching the same subtree more than once.
+        watch_roots = []
+
+        for root in sorted(roots, key=len):
+            if not any(
+                os.path.commonpath([root, parent]) == parent
+                for parent in watch_roots
+                if os.path.splitdrive(root)[0] == os.path.splitdrive(parent)[0]
+            ):
+                watch_roots.append(root)
 
         observer = Observer()
-        observer.schedule(
-            DP2ExternalFileHandler(self._dp2_notify_external),
-            watch_root,
-            recursive=True,
-        )
+
+        for root in watch_roots:
+            os.makedirs(root, exist_ok=True)
+
+            observer.schedule(
+                DP2ExternalFileHandler(self._dp2_notify_external),
+                root,
+                recursive=True,
+            )
+
+            logger.info(f"[EXTERNAL] Watching {root}")
+
         observer.start()
 
         self._dp2_external_observer = observer
 
-        logger.info(f"[EXTERNAL] Watching {watch_root}")
-
-        # Reconcile files created before watcher startup.
+        # First reconcile ordinary inputs that already exist.
         dag._dp2_check_external_paths(list(dag._dp2_waiting_external))
+
+        # Reconcile timestamped source files already on disk.
+        # This is needed for offline runs and restarts.
+        reconciled = set()
+
+        for root in self._dp2_source_roots:
+            if not os.path.isdir(root):
+                continue
+
+            for directory, _, filenames in os.walk(root):
+                for filename in filenames:
+                    raw_path = os.path.join(directory, filename)
+
+                    normalized = self._dp2_normalize_external_source(raw_path)
+
+                    if normalized is not None:
+                        reconciled.add(normalized)
+
+        if reconciled:
+            dag._dp2_check_external_paths(reconciled)
 
         logger.info(
             f"[EXTERNAL] Initial waiting files: {len(dag._dp2_waiting_external)}"
