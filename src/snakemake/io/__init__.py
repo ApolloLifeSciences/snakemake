@@ -1336,22 +1336,29 @@ def get_flag_value(value, flag_type):
             return None
 
 
-def external(value, *, source_pattern=None):
+def external(value, *, source_pattern=None, normalized_pattern=None):
     """
     Mark an input as externally produced.
 
-    With source_pattern, match physical files and expose them
-    via symlinks at the normalized input paths.
+    If source_pattern is provided, incoming raw files are matched
+    against that pattern and exposed through normalized symlinks.
+
+    normalized_pattern is optional when value is itself a
+    wildcard pattern. For expanded filenames, supply the
+    original wildcard template explicitly.
     """
     if source_pattern is None:
         return flag(value, "external")
+
+    if normalized_pattern is None:
+        normalized_pattern = os.fspath(value)
 
     return flag(
         value,
         "external",
         {
             "source_pattern": os.fspath(source_pattern),
-            "normalized_pattern": os.fspath(value),
+            "normalized_pattern": os.fspath(normalized_pattern),
             "materialization": "symlink",
         },
     )
