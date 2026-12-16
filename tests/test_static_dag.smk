@@ -1,32 +1,57 @@
-
+from pathlib import Path
 from snakemake.io import external
 
-N_IMAGES = 1000
+N_TILES = 2
+N_IMAGES = 10
+
+FINAL_TARGET = "results/final.txt"
+
+
+def image_target(tile, image):
+    return f"processed/tile_{tile}/image_{image}.txt"
+
+
+def tile_target(tile):
+    return f"tiles/tile_{tile}.txt"
+
 
 rule all:
     input:
-        "results/final.txt"
+        FINAL_TARGET
 
 
 rule preprocess:
     input:
-        external("raw/image_{i}.tif")
-    output:
-        "processed/image_{i}.txt"
-    shell:
-        "python -c \"from pathlib import Path; "
-        "Path(r'{output}').write_text(Path(r'{input}').read_text())\""
-
-
-rule aggregate:
-    input:
-        expand("processed/image_{i}.txt", i=range(N_IMAGES))
-    output:
-        "results/final.txt"
-    run:
-        from pathlib import Path
-
-        Path(output[0]).parent.mkdir(parents=True, exist_ok=True)
-        Path(output[0]).write_text(
-            "\n".join(Path(f).read_text() for f in input)
+        external(
+            "normalized/tile_{tile}/image_{image}.txt",
+            source_pattern="raw/tile_{tile}/image_{image}_{timestamp}.txt",
         )
+    output:
+        "processed/tile_{tile}/image_{image}.txt"
+    shell:
+        "mkdir -p $(dirname {output:q}) && cp {input:q} {output:q}"
+
+
+rule tile:
+    input:
+        lambda wc: [
+            image_target(wc.tile, image)
+            for image in range(N_IMAGES)
+        ]
+    output:
+        "tiles/tile_{tile}.txt"
+    run:
+        path = Path(output[0])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("tile complete")
+
+
+rule final:
+    input:
+        [tile_target(tile) for tile in range(N_TILES)]
+    output:
+        FINAL_TARGET
+    run:
+        path = Path(output[0])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("analysis complete")
